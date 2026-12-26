@@ -43,5 +43,6 @@
     <string name="pdf_version">Versione PDF</string>
     <string name="pages">Pagine</string>
     <string name="zoom">Zoom</string>
-    <string name="zoom_in">Ingrandisci</string>
+    <string name="zoom_in">Aumenta zoom</string>
+    <string name="zoom_out">Riduci zoom</string>
 </resources>
