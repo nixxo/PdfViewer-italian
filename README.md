@@ -43,3 +43,12 @@ Run the tests:
 ```sh
 npm test
 ```
+
+## Italian localization fork
+
+- `main` mirrors upstream `GrapheneOS/PdfViewer` and is not built for releases.
+- `ita-loc` contains the fork localization/build configuration and is the Weblate target.
+- Release APKs are built only from commits based on an exact upstream release tag.
+- Increasing `modVersion` in `app/build.gradle.kts` on `ita-loc` builds, tags, and publishes a release; translation updates do not.
+- The daily `Sync upstream and release` workflow merges new upstream release tags and publishes the modded release.
+- `ita-loc` must remain the repository default branch; `main` remains the upstream mirror.

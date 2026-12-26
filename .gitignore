@@ -3,6 +3,7 @@
 local.properties
 build/
 keystore.properties
+*.jks
 *.keystore
 /.idea
 /releases

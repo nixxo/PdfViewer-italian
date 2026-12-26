@@ -1,0 +1,220 @@
+name: Sync upstream and release
+
+# Scheduled workflows only run from the repository's default branch.
+# Keep the default branch set to ita-loc; main remains the upstream mirror.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror-main:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fast-forward main mirror from upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/GrapheneOS/PdfViewer.git
+          git fetch --no-tags upstream "+refs/heads/main:refs/remotes/upstream/main"
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+
+          UPSTREAM_MAIN=$(git rev-parse refs/remotes/upstream/main)
+          ORIGIN_MAIN=$(git rev-parse refs/remotes/origin/main)
+
+          if [ "$ORIGIN_MAIN" = "$UPSTREAM_MAIN" ]; then
+            echo "main already matches upstream main"
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$ORIGIN_MAIN" "$UPSTREAM_MAIN"; then
+            echo "Fork main has diverged from upstream; refusing to overwrite it" >&2
+            exit 1
+          fi
+
+          git push origin "${UPSTREAM_MAIN}:refs/heads/main"
+
+  sync-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ita-loc
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+
+      - name: Prepare upstream release sync
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "do_release=false" >> "$GITHUB_OUTPUT"
+
+          git remote add upstream https://github.com/GrapheneOS/PdfViewer.git
+          git fetch --no-tags origin "+refs/heads/ita-loc:refs/remotes/origin/ita-loc"
+          git fetch --tags origin
+          git checkout -B ita-loc refs/remotes/origin/ita-loc
+
+          git fetch --no-tags upstream \
+            "+refs/heads/main:refs/remotes/upstream/main" \
+            "+refs/tags/*:refs/tags/*"
+
+          LATEST_RELEASE=$(gh api repos/GrapheneOS/PdfViewer/releases/latest --jq '.tag_name')
+          if [[ ! "$LATEST_RELEASE" =~ ^[0-9]+$ ]]; then
+            echo "Upstream latest release tag does not match expected pattern: $LATEST_RELEASE" >&2
+            exit 1
+          fi
+
+          TARGET_SHA=$(git rev-parse "refs/tags/${LATEST_RELEASE}^{commit}")
+          SOURCE_VERSION=$(bash .github/scripts/release-version.sh upstream-version)
+
+          # Numeric tag assumption: tag equals Gradle versionCode.
+          # For other upstream tag schemes, replace this comparison with a
+          # mapping-aware version comparison.
+          if [ "$LATEST_RELEASE" -lt "$SOURCE_VERSION" ]; then
+            echo "Latest upstream release $LATEST_RELEASE is older than fork source $SOURCE_VERSION; waiting for upstream release"
+            exit 0
+          fi
+
+          BASE_SHA=$(git merge-base HEAD refs/remotes/upstream/main)
+          if [ "$BASE_SHA" = "$TARGET_SHA" ]; then
+            echo "ita-loc is already based on upstream release $LATEST_RELEASE ($TARGET_SHA)"
+            exit 0
+          fi
+
+          ORIGINAL_TIP=$(git rev-parse HEAD)
+          REWROTE_HISTORY=false
+
+          is_upstream_release_commit() {
+            git tag --list '[0-9]*' --format='%(*objectname) %(objectname)' \
+              | awk -v target="$1" '
+                  ($1 != "" && $1 == target) || ($1 == "" && $2 == target) { found = 1 }
+                  END { exit !found }
+                '
+          }
+
+          if is_upstream_release_commit "$BASE_SHA" \
+            && git merge-base --is-ancestor "$BASE_SHA" "$TARGET_SHA"; then
+            echo "Merging upstream release tag $LATEST_RELEASE into ita-loc"
+            if ! git merge --no-edit "refs/tags/${LATEST_RELEASE}"; then
+              git merge --abort || true
+              echo "Failed to merge upstream release $LATEST_RELEASE; resolve conflicts manually" >&2
+              exit 1
+            fi
+          else
+            echo "Rebasing localization commits onto upstream release tag $LATEST_RELEASE"
+            if ! git rebase --onto "refs/tags/${LATEST_RELEASE}" "$BASE_SHA"; then
+              git rebase --abort || true
+              echo "Failed to rebase onto upstream release $LATEST_RELEASE; resolve conflicts manually" >&2
+              exit 1
+            fi
+            REWROTE_HISTORY=true
+          fi
+
+          NEW_BASE=$(git merge-base HEAD refs/remotes/upstream/main)
+          if [ "$NEW_BASE" != "$TARGET_SHA" ]; then
+            echo "ita-loc is not based on upstream release $LATEST_RELEASE after sync" >&2
+            echo "Expected base: $TARGET_SHA" >&2
+            echo "Actual base:   $NEW_BASE" >&2
+            exit 1
+          fi
+
+          SYNCED_VERSION=$(bash .github/scripts/release-version.sh upstream-version)
+          if [ "$SYNCED_VERSION" != "$LATEST_RELEASE" ]; then
+            echo "Synced versionCode $SYNCED_VERSION does not match upstream release $LATEST_RELEASE" >&2
+            exit 1
+          fi
+
+          NEXT_MOD=$(bash .github/scripts/release-version.sh next-mod-version "$LATEST_RELEASE")
+          bash .github/scripts/release-version.sh set-mod-version "$NEXT_MOD"
+          NEW_TAG=$(bash .github/scripts/release-version.sh expected-tag)
+
+          if git rev-parse --verify --quiet "refs/tags/${NEW_TAG}" >/dev/null; then
+            echo "Release tag $NEW_TAG already exists" >&2
+            exit 1
+          fi
+
+          git add app/build.gradle.kts
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${NEW_TAG}"
+          fi
+
+          {
+            echo "do_release=true"
+            echo "tag=${NEW_TAG}"
+            echo "rewrote_history=${REWROTE_HISTORY}"
+            echo "original_tip=${ORIGINAL_TIP}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        if: steps.prepare.outputs.do_release == 'true'
+        uses: ./.github/actions/build-signed-release
+        with:
+          keystore-base64: ${{ secrets.KEYSTORE_BASE64 }}
+          keystore-password: ${{ secrets.KEYSTORE_PASSWORD }}
+          key-alias: ${{ secrets.KEY_ALIAS }}
+          key-password: ${{ secrets.KEY_PASSWORD }}
+          asset-name: PdfViewer-IT-${{ steps.prepare.outputs.tag }}.apk
+
+      - name: Push release commit and tag
+        if: steps.prepare.outputs.do_release == 'true'
+        shell: bash
+        env:
+          NEW_TAG: ${{ steps.prepare.outputs.tag }}
+          REWROTE_HISTORY: ${{ steps.prepare.outputs.rewrote_history }}
+          ORIGINAL_TIP: ${{ steps.prepare.outputs.original_tip }}
+        run: |
+          set -euo pipefail
+          if [ "$REWROTE_HISTORY" = "true" ]; then
+            git push "--force-with-lease=refs/heads/ita-loc:${ORIGINAL_TIP}" origin HEAD:refs/heads/ita-loc
+          else
+            git push origin HEAD:refs/heads/ita-loc
+          fi
+          git tag "$NEW_TAG"
+          git push origin "refs/tags/${NEW_TAG}"
+
+      - name: Create GitHub Release
+        if: steps.prepare.outputs.do_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ steps.prepare.outputs.tag }}
+          ASSET: PdfViewer-IT-${{ steps.prepare.outputs.tag }}.apk
+        run: |
+          set -euo pipefail
+          UPSTREAM_VERSION=$(bash .github/scripts/release-version.sh upstream-version)
+          if gh release view "$NEW_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $NEW_TAG already exists" >&2
+            exit 1
+          fi
+          gh release create "$NEW_TAG" "$ASSET" "$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PdfViewer IT ${NEW_TAG#v}" \
+            --notes "Italian localization build based on upstream release $UPSTREAM_VERSION."

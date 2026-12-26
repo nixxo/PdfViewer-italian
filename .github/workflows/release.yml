@@ -1,0 +1,154 @@
+name: Release APK
+
+on:
+  push:
+    branches:
+      - ita-loc
+    paths:
+      - 'app/build.gradle.kts'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+
+      - name: Prepare release
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          echo "do_release=false" >> "$GITHUB_OUTPUT"
+
+          git fetch --tags origin
+          git fetch --no-tags origin "refs/heads/ita-loc:refs/remotes/origin/ita-loc"
+
+          NEW_UPSTREAM=$(bash .github/scripts/release-version.sh upstream-version)
+          NEW_MOD=$(bash .github/scripts/release-version.sh mod-version)
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            if [[ ! "${BEFORE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "Previous branch commit is unavailable (history may have been rewritten); skipping release"
+              exit 0
+            fi
+
+            PREVIOUS_GRADLE_FILE="$RUNNER_TEMP/previous-build.gradle.kts"
+            git show "${BEFORE_SHA}:app/build.gradle.kts" > "$PREVIOUS_GRADLE_FILE"
+
+            OLD_UPSTREAM=$(GRADLE_FILE="$PREVIOUS_GRADLE_FILE" bash .github/scripts/release-version.sh upstream-version)
+            OLD_MOD=$(GRADLE_FILE="$PREVIOUS_GRADLE_FILE" bash .github/scripts/release-version.sh mod-version)
+
+            if [ "$NEW_MOD" -le "$OLD_MOD" ]; then
+              echo "modVersion did not increase ($OLD_MOD -> $NEW_MOD); skipping release"
+              exit 0
+            fi
+
+            if [ "$NEW_UPSTREAM" != "$OLD_UPSTREAM" ]; then
+              echo "Upstream versionCode changed manually ($OLD_UPSTREAM -> $NEW_UPSTREAM); upstream sync manages upstream version updates" >&2
+              exit 1
+            fi
+
+            echo "modVersion increased ($OLD_MOD -> $NEW_MOD)"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual release dispatch for the current ita-loc commit"
+          else
+            echo "Unsupported event: $GITHUB_EVENT_NAME" >&2
+            exit 1
+          fi
+
+          RELEASE_TAG=$(bash .github/scripts/release-version.sh expected-tag)
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping"
+            exit 0
+          fi
+
+          if git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            EXISTING_TAG_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+            if [ "$EXISTING_TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "Tag ${RELEASE_TAG} already exists on a different commit" >&2
+              exit 1
+            fi
+          fi
+
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/ita-loc; then
+            echo "Release commit $GITHUB_SHA is not part of the ita-loc branch" >&2
+            exit 1
+          fi
+
+          git remote add upstream https://github.com/GrapheneOS/PdfViewer.git
+          git fetch --no-tags upstream \
+            "+refs/heads/main:refs/remotes/upstream/main" \
+            "+refs/tags/${NEW_UPSTREAM}:refs/tags/upstream-release-${NEW_UPSTREAM}"
+          UPSTREAM_RELEASE_SHA=$(git rev-parse "refs/tags/upstream-release-${NEW_UPSTREAM}^{commit}")
+          BASE_SHA=$(git merge-base HEAD refs/remotes/upstream/main)
+          if [ "$BASE_SHA" != "$UPSTREAM_RELEASE_SHA" ]; then
+            echo "Release commit is not based on upstream release $NEW_UPSTREAM" >&2
+            echo "HEAD merge-base with upstream main: $BASE_SHA" >&2
+            echo "Upstream release $NEW_UPSTREAM commit: $UPSTREAM_RELEASE_SHA" >&2
+            exit 1
+          fi
+
+          echo "Preparing release ${RELEASE_TAG}"
+          {
+            echo "do_release=true"
+            echo "tag=${RELEASE_TAG}"
+            echo "asset_name=PdfViewer-IT-${RELEASE_TAG}.apk"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        if: steps.prepare.outputs.do_release == 'true'
+        uses: ./.github/actions/build-signed-release
+        with:
+          keystore-base64: ${{ secrets.KEYSTORE_BASE64 }}
+          keystore-password: ${{ secrets.KEYSTORE_PASSWORD }}
+          key-alias: ${{ secrets.KEY_ALIAS }}
+          key-password: ${{ secrets.KEY_PASSWORD }}
+          asset-name: ${{ steps.prepare.outputs.asset_name }}
+
+      - name: Create tag and GitHub Release
+        if: steps.prepare.outputs.do_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          ASSET: ${{ steps.prepare.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_VERSION=$(bash .github/scripts/release-version.sh upstream-version)
+
+          if ! git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            git tag "$TAG"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists" >&2
+            exit 1
+          fi
+          gh release create "$TAG" "$ASSET" "$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PdfViewer IT ${TAG#v}" \
+            --notes "Italian localization build based on upstream release $UPSTREAM_VERSION."

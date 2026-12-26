@@ -1,0 +1,79 @@
+name: Build signed release APK
+
+description: Build, sign, verify, and prepare the release APK and checksum.
+
+inputs:
+  keystore-base64:
+    description: Base64-encoded release keystore
+    required: true
+  keystore-password:
+    description: Keystore password
+    required: true
+  key-alias:
+    description: Release key alias
+    required: true
+  key-password:
+    description: Release key password
+    required: true
+  asset-name:
+    description: File name for the APK release asset
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Decode signing keystore
+      shell: bash
+      env:
+        KEYSTORE_BASE64: ${{ inputs.keystore-base64 }}
+      run: |
+        set -euo pipefail
+        printf '%s' "$KEYSTORE_BASE64" \
+          | tr -d '\r\n\t ' \
+          | base64 --decode > "$RUNNER_TEMP/release.jks"
+        chmod 600 "$RUNNER_TEMP/release.jks"
+
+    - name: Write keystore.properties
+      shell: bash
+      env:
+        KEYSTORE_PASSWORD: ${{ inputs.keystore-password }}
+        KEY_ALIAS: ${{ inputs.key-alias }}
+        KEY_PASSWORD: ${{ inputs.key-password }}
+      run: |
+        set -euo pipefail
+        {
+          printf 'storeFile=%s\n' "$RUNNER_TEMP/release.jks"
+          printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+          printf 'keyAlias=%s\n' "$KEY_ALIAS"
+          printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          printf 'uploadKeyAlias=%s\n' "$KEY_ALIAS"
+          printf 'uploadKeyPassword=%s\n' "$KEY_PASSWORD"
+        } > keystore.properties
+        chmod 600 keystore.properties
+
+    - name: Set up Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: '24'
+        cache: npm
+
+    - name: Build release APK
+      shell: bash
+      run: ./gradlew assembleRelease --no-daemon
+
+    - name: Verify APK signature
+      shell: bash
+      run: |
+        set -euo pipefail
+        SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+        APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+        "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+
+    - name: Prepare release files
+      shell: bash
+      env:
+        ASSET_NAME: ${{ inputs.asset-name }}
+      run: |
+        set -euo pipefail
+        cp app/build/outputs/apk/release/app-release.apk "$ASSET_NAME"
+        sha256sum "$ASSET_NAME" > "$ASSET_NAME.sha256"

@@ -47,7 +47,7 @@ android {
     namespace = "app.grapheneos.pdfviewer"
 
     defaultConfig {
-        applicationId = "app.grapheneos.pdfviewer"
+        applicationId = "io.github.nixxo.gos.pdfviewer"
         minSdk = 26
         targetSdk = 37
         versionCode = 33
@@ -64,13 +64,14 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
-            resValue("string", "app_name", "PDF Viewer d")
+            resValue("string", "app_name", "PdfViewer IT d")
         }
 
         getByName("release") {
             isShrinkResources = true
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            resValue("string", "app_name", "PdfViewer IT")
             if (useKeystoreProperties) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -92,7 +93,21 @@ android {
     }
 
     androidResources {
-        localeFilters += listOf("en")
+        localeFilters += listOf("en", "it")
+    }
+}
+
+/*
+ * Localization fork versioning: inherit upstream versionCode and append the
+ * localization revision.
+ */
+android {
+    defaultConfig {
+        val upstreamVersion = requireNotNull(versionCode)
+        val modVersion = 1
+
+        versionCode = upstreamVersion * 100 + modVersion
+        versionName = "$upstreamVersion-it.$modVersion"
     }
 }
 
