@@ -11,4 +11,9 @@
     <string name="action_rotate_clockwise">Ruota in senso orario</string>
     <string name="action_rotate_counterclockwise">Ruota in senso antiorario</string>
     <string name="action_share">Condividi</string>
+    <string name="debug_action_crash_webview">Arresto anomalo WebView</string>
+    <string name="reload">Riavvia</string>
+    <string name="file_name">Nome file</string>
+    <string name="file_size">Dimensione file</string>
+    <string name="creation_date">Data creazione</string>
 </resources>
