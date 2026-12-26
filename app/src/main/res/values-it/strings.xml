@@ -2,4 +2,13 @@
 <resources>
     <string name="app_name">PDF Viewer</string>
     <string name="action_save_as">Salva come</string>
+    <string name="action_previous">Pagina precedente</string>
+    <string name="action_next">Pagina successiva</string>
+    <string name="action_open">Apri documento</string>
+    <string name="action_first">Prima pagina</string>
+    <string name="action_last">Ultima pagina</string>
+    <string name="action_jump_to_page">Vai alla pagina</string>
+    <string name="action_rotate_clockwise">Ruota in senso orario</string>
+    <string name="action_rotate_counterclockwise">Ruota in senso antiorario</string>
+    <string name="action_share">Condividi</string>
 </resources>
